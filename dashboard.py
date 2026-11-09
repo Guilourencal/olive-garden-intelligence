@@ -2741,10 +2741,10 @@ elif aba_sel == "Analises":
     st.markdown("<br>", unsafe_allow_html=True)
 
 
-    # BLOCO 6 — Projecao de Vendas 4 Semanas (Ensemble STL + Ano Anterior)
+    # BLOCO 6 — Projecao de Vendas 4 Semanas (le projecoes_historico do aprender_modelo.py v2)
     with st.container(border=True):
         st.markdown('<div class="section-title">Projecao de Vendas — Proximas 4 Semanas</div>', unsafe_allow_html=True)
-        st.markdown('<div style="font-size:12px; color:#8B7A5A; margin-bottom:16px;">Modelo ensemble: STL (sazonalidade semanal + mensal + tendencia) combinado com ano anterior. Pesos calculados automaticamente por backtest de 3 janelas por filial. MAPE mediano da rede: ~20%.</div>', unsafe_allow_html=True)
+        st.markdown('<div style="font-size:12px; color:#8B7A5A; margin-bottom:16px;">Projecao de venda de salao do modelo calibrado (aprender_modelo.py): metodo escolhido por backtest de 12 semanas em cada filial, com correcao de vies. Faixa = +/- erro medio diario do metodo no backtest. Atualiza quando o modelo roda.</div>', unsafe_allow_html=True)
 
         from datetime import timedelta
 
@@ -2765,92 +2765,48 @@ elif aba_sel == "Analises":
         inicio_proj = hoje_proj + timedelta(days=1)
         fim_proj = hoje_proj + timedelta(days=28)
 
-        def calcular_pesos_auto(dff, hoje_p, janelas=[56, 84, 112]):
-            mapes_stl, mapes_a1 = [], []
-            for janela in janelas:
-                corte = hoje_p - timedelta(days=janela)
-                treino = dff[dff["data"] <= corte]
-                teste = dff[(dff["data"] > corte) & (dff["data"] <= corte + timedelta(days=28))]
-                if len(treino) < 60 or len(teste) == 0:
-                    continue
-                media_b = treino["venda_salao"].mean()
-                f_dow = treino.groupby("dow")["venda_salao"].mean() / media_b
-                f_mes = treino.groupby("mes_num")["venda_salao"].mean() / media_b
-                t2 = treino.copy()
-                t2["t"] = (t2["data"] - t2["data"].min()).dt.days
-                coef = np.polyfit(t2["t"], t2["venda_salao"], 1)
-                rec = treino[treino["data"] >= treino["data"].max() - timedelta(days=28)]
-                f_rec = rec["venda_salao"].mean() / media_b if len(rec) > 0 else 1.0
-                f_a1 = (treino["venda_salao"] / treino["venda_ano1"]).replace([np.inf,-np.inf], np.nan).dropna().median()
-                e_stl, e_a1 = [], []
-                for _, row in teste.iterrows():
-                    t_d = (row["data"] - treino["data"].min()).days
-                    p_stl = media_b * f_dow.get(row["dow"],1.0) * f_mes.get(row["mes_num"],1.0) * (1 + coef[0]*t_d/media_b) * f_rec
-                    real = row["venda_salao"]
-                    e_stl.append(abs(p_stl - real) / real * 100)
-                    if pd.notna(row["venda_ano1"]) and row["venda_ano1"] > 0:
-                        e_a1.append(abs(row["venda_ano1"]*f_a1 - real) / real * 100)
-                if e_stl: mapes_stl.append(np.mean(e_stl))
-                if e_a1: mapes_a1.append(np.mean(e_a1))
-            if not mapes_stl or not mapes_a1:
-                return 0.7, 0.3
-            inv_stl = 1 / np.mean(mapes_stl)
-            inv_a1 = 1 / np.mean(mapes_a1)
-            peso_stl = inv_stl / (inv_stl + inv_a1)
-            return peso_stl, 1 - peso_stl
+        # Projecao lida do modelo calibrado (aprender_modelo.py v2 -> projecoes_historico, rodada mais recente)
+        @st.cache_data(ttl=3600)
+        def carregar_projecoes_modelo():
+            conn = get_conn()
+            try:
+                dfp = pd.read_sql("""SELECT filial, data_projecao, data_alvo, valor_projetado, metodo, fator_calib
+                                     FROM projecoes_historico
+                                     WHERE data_projecao = (SELECT MAX(data_projecao) FROM projecoes_historico)
+                                     ORDER BY filial, data_alvo""", conn)
+                dfb = pd.read_sql("SELECT filial, parametro, mape_historico, bias_historico FROM modelo_parametros WHERE parametro LIKE 'bt_%'", conn)
+            finally:
+                conn.close()
+            return dfp, dfb
 
+        df_pm, df_bt = carregar_projecoes_modelo()
         resultados_proj = []
-        for filial in sorted(df_proj["filial_curta"].unique()):
-            dff = df_proj[df_proj["filial_curta"] == filial].copy().sort_values("data")
-            treino = dff[dff["data"] <= hoje_proj]
-            if len(treino) < 60:
-                continue
-            peso_stl, peso_a1 = calcular_pesos_auto(dff, hoje_proj)
-            media_base = treino["venda_salao"].mean()
-            fator_dow = treino.groupby("dow")["venda_salao"].mean() / media_base
-            fator_mes = treino.groupby("mes_num")["venda_salao"].mean() / media_base
-            t2 = treino.copy()
-            t2["t"] = (t2["data"] - t2["data"].min()).dt.days
-            coef = np.polyfit(t2["t"], t2["venda_salao"], 1)
-            recente = treino[treino["data"] >= hoje_proj - timedelta(days=28)]
-            fator_rec = recente["venda_salao"].mean() / media_base if len(recente) > 0 else 1.0
-            fator_rec = float(np.clip(fator_rec, 0.85, 1.15))
-            ult12 = treino[treino["data"] >= hoje_proj - timedelta(days=84)]
-            fator_a1_med = (treino["venda_salao"] / treino["venda_ano1"]).replace([np.inf,-np.inf], np.nan).dropna().median()
-            desvio_dow = ult12.groupby("dow")["venda_salao"].std().to_dict()
-            dias_proj = []
-            for d in range(1, 29):
-                data_d = inicio_proj + timedelta(days=d-1)
-                dow_d = data_d.weekday()
-                mes_d = data_d.month
-                t_d = (data_d - treino["data"].min()).days
-                p_stl = media_base * fator_dow.get(dow_d,1.0) * fator_mes.get(mes_d,1.0) * (1 + coef[0]*t_d/media_base) * fator_rec
-                data_ano1 = data_d - timedelta(days=364)
-                ano1_row = dff[dff["data"] == pd.Timestamp(data_ano1)]
-                if len(ano1_row) > 0 and ano1_row["venda_salao"].values[0] > 0:
-                    p_a1 = ano1_row["venda_salao"].values[0] * fator_a1_med
-                    p_final = p_stl * peso_stl + p_a1 * peso_a1
-                else:
-                    p_final = p_stl
-                desvio_d = desvio_dow.get(dow_d, p_final * 0.20)
-                dias_proj.append({
-                    "data_proj": data_d,
-                    "dow": dow_d,
-                    "mes": mes_d,
-                    "projecao": max(p_final, 0),
-                    "proj_low": max(p_final - desvio_d, 0),
-                    "proj_high": p_final + desvio_d,
-                    "semana": (d - 1) // 7 + 1
-                })
-            df_dias = pd.DataFrame(dias_proj)
-            resultados_proj.append({
-                "filial": filial,
-                "peso_stl": peso_stl,
-                "peso_a1": peso_a1,
-                "df": df_dias
-            })
+        if len(df_pm):
+            df_pm["data_alvo"] = pd.to_datetime(df_pm["data_alvo"])
+            hoje_proj = pd.Timestamp(df_pm["data_projecao"].max())
+            inicio_proj = hoje_proj + timedelta(days=1)
+            fim_proj = hoje_proj + timedelta(days=28)
+            for filial, g in df_pm.groupby("filial"):
+                g = g.sort_values("data_alvo").head(28)
+                metodo = g["metodo"].dropna().iloc[0] if g["metodo"].notna().any() else "atual"
+                bt = df_bt[(df_bt["filial"] == filial) & (df_bt["parametro"] == "bt_" + metodo)]
+                mape_f = float(bt["mape_historico"].iloc[0]) if len(bt) else 20.0
+                vies_f = float(bt["bias_historico"].iloc[0]) if len(bt) else 0.0
+                calib_f = float(g["fator_calib"].dropna().iloc[0]) if g["fator_calib"].notna().any() else 1.0
+                dias_proj = []
+                for i, r in enumerate(g.itertuples()):
+                    v = float(r.valor_projetado)
+                    dias_proj.append({"data_proj": r.data_alvo, "dow": r.data_alvo.weekday(), "mes": r.data_alvo.month,
+                                      "projecao": v, "proj_low": v * (1 - mape_f / 100), "proj_high": v * (1 + mape_f / 100),
+                                      "semana": i // 7 + 1})
+                resultados_proj.append({"filial": filial, "metodo": metodo, "mape": mape_f, "vies": vies_f, "fator_calib": calib_f,
+                                        "peso_stl": 1.0 if mape_f <= 15 else 0.5, "peso_a1": 0.0,
+                                        "df": pd.DataFrame(dias_proj)})
 
         # Cards de resumo por filial
+        if not resultados_proj:
+            st.warning("Sem projecoes gravadas. Rode python aprender_modelo.py.")
+            st.stop()
         cols_proj = st.columns(len(resultados_proj))
         for idx, res in enumerate(resultados_proj):
             total = res["df"]["projecao"].sum()
@@ -2863,7 +2819,7 @@ elif aba_sel == "Analises":
                     <div style="font-size:9px; color:#D8CFC0; letter-spacing:2px; margin-bottom:6px;">{res["filial"].upper()}</div>
                     <div style="font-size:20px; font-weight:800; color:#F5F0E8; margin-bottom:4px;">R$ {total/1000:.0f}k</div>
                     <div style="font-size:10px; color:#D8CFC0; margin-bottom:6px;">[{low/1000:.0f}k — {high/1000:.0f}k]</div>
-                    <div style="font-size:10px; color:#8B9A2E;">STL {peso_stl:.0%} / Ano Ant {res["peso_a1"]:.0%}</div>
+                    <div style="font-size:10px; color:#8B9A2E;">{res["metodo"]} · erro {res["mape"]:.0f}% · vies {res["vies"]:+.0f}%</div>
                     </div>''', unsafe_allow_html=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
@@ -2910,7 +2866,7 @@ elif aba_sel == "Analises":
         fig_linha.add_trace(go.Scatter(
             x=df_sel["data_proj"], y=df_sel["projecao"], mode="lines+markers",
             line=dict(color=VERDE, width=2), marker=dict(size=6, color=VERDE),
-            name="Projecao Ensemble",
+            name="Projecao do modelo",
             text=[f"R$ {v:,.0f}" for v in df_sel["projecao"]],
             hovertemplate="%{x|%d/%m}<br>%{text}<extra></extra>"
         ))

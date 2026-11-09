@@ -1,202 +1,240 @@
-import psycopg2
+# -*- coding: utf-8 -*-
+# aprender_modelo.py v2 (09/11/2026)
+# - Tambore entra no modelo (TAM / Olive Garden - Tambore -> 'Tambore')
+# - Calibracao automatica: a cada rodada, backtest de 12 semanas por filial escolhe o metodo de menor erro
+#   e corrige o vies pelo erro das ultimas 8 semanas
+# - Loja sem venda de salao nos ultimos 14 dias nao recebe projecao (ex.: GRU2 zerada)
+# - Feriado so recebe fator de evento em dia util (seg-sex); feriado em sab/dom fica com fator 1
+import warnings; warnings.filterwarnings("ignore")
+import pandas as pd, numpy as np
+from datetime import timedelta
 from db import get_conn
-import pandas as pd
-import numpy as np
-from datetime import date, timedelta
 
-def calcular_modelo_filial(dff, hoje, datas_eventos=set()):
-    dff = dff[(dff["venda_salao"] > 0) & (~dff["data"].dt.date.isin(datas_eventos))].copy()
-    dff['dow'] = dff['data'].dt.dayofweek
-    dff['mes'] = dff['data'].dt.month
+METODOS = ['atual', 'atual_calib', 'dow8_saz', 'dow8_saz_calib', 'mix']
+FILIAIS_TODAS = ['Aricanduva', 'Center Norte', 'Dom Pedro', 'Guarulhos GRU2', 'Guarulhos GRU3', 'Morumbi', 'Tambore']
+JANELA_CALIB = 56      # dias de erro usados para corrigir o vies
+CLIP_CALIB = (0.7, 1.3)
+SEMANAS_BT = 12        # semanas de backtest para escolher o metodo
+MIN_N_ESCOLHA = 100    # com menos amostras, usa atual_calib
 
-    # Remover outliers por DOW
-    clean_parts = []
-    for dow_v in dff['dow'].unique():
-        grupo = dff[dff['dow'] == dow_v]
-        q1 = grupo['venda_salao'].quantile(0.10)
-        q3 = grupo['venda_salao'].quantile(0.90)
-        iqr = q3 - q1
-        clean_parts.append(grupo[(grupo['venda_salao'] >= q1-1.5*iqr) & (grupo['venda_salao'] <= q3+1.5*iqr)])
-    dff_c = pd.concat(clean_parts)
+def nome(f):
+    f = str(f).replace('Olive Garden - ', '')
+    return 'Tambore' if f in ('TAM', 'Tambore', 'Tambor\u00e9') else f
 
-    media = dff_c['venda_salao'].mean()
-    fator_dow = dff_c.groupby('dow')['venda_salao'].mean() / media
-    fator_mes = dff_c.groupby('mes')['venda_salao'].mean() / media
-    # Fator semana do mes (S1=dias 1-7, S2=8-14, S3=15-21, S4=22-31)
-    dff_c['semana_mes'] = dff_c['data'].dt.day.apply(lambda d: 1 if d<=7 else 2 if d<=14 else 3 if d<=21 else 4)
-    fator_semana_mes = dff_c.groupby('semana_mes')['venda_salao'].mean() / media
-    recente = dff_c[dff_c['data'] >= hoje - timedelta(days=28)]
-    fator_rec_raw = recente['venda_salao'].mean() / media if len(recente) > 0 else 1.0
-    fator_rec = float(np.clip(fator_rec_raw, 0.85, 1.15))
-    fator_a1 = (dff_c['venda_salao'] / dff['venda_ano1']).replace([np.inf,-np.inf], np.nan).dropna().median()
+def sem_mes(d):
+    return 1 if d.day <= 7 else 2 if d.day <= 14 else 3 if d.day <= 21 else 4
 
-    # Pesos automaticos por backtest 3 janelas
-    mapes_stl, mapes_a1 = [], []
-    for janela in [56, 84, 112]:
-        corte = hoje - timedelta(days=janela)
-        treino = dff_c[dff_c['data'] <= corte]
-        teste = dff[(dff['data'] > corte) & (dff['data'] <= corte + timedelta(days=28))]
-        if len(treino) < 30 or len(teste) == 0:
-            continue
-        m_b = treino['venda_salao'].mean()
-        f_d = treino.groupby('dow')['venda_salao'].mean() / m_b
-        f_m = treino.groupby('mes')['venda_salao'].mean() / m_b
-        rec_t = treino[treino['data'] >= corte - timedelta(days=28)]
-        f_r = float(np.clip(rec_t['venda_salao'].mean() / m_b if len(rec_t) > 0 else 1.0, 0.85, 1.15))
-        f_a = (treino['venda_salao'] / dff[dff['data'] <= corte]['venda_ano1']).replace([np.inf,-np.inf], np.nan).dropna().median()
-        e_stl, e_a1 = [], []
-        for _, row in teste.iterrows():
-            p_s = m_b * f_d.get(row['dow'],1.0) * f_m.get(row['mes'],1.0) * f_r
-            real = row['venda_salao']
-            e_stl.append(abs(p_s - real) / real * 100)
-            if pd.notna(row['venda_ano1']) and row['venda_ano1'] > 0:
-                e_a1.append(abs(row['venda_ano1'] * f_a - real) / real * 100)
-        if e_stl: mapes_stl.append(np.mean(e_stl))
-        if e_a1: mapes_a1.append(np.mean(e_a1))
+def params_atual(tr, origem):
+    m = tr['venda_salao'].mean()
+    fd = tr.groupby(tr['data'].dt.dayofweek)['venda_salao'].mean() / m
+    fm = tr.groupby(tr['data'].dt.month)['venda_salao'].mean() / m
+    fs = tr.groupby(tr['data'].map(sem_mes))['venda_salao'].mean() / m
+    rec = tr[tr['data'] > origem - timedelta(days=28)]['venda_salao']
+    fr = float(np.clip(rec.mean() / m if len(rec) else 1.0, 0.85, 1.15))
+    f_a1 = (tr['venda_salao'] / tr['venda_ano1']).replace([np.inf, -np.inf], np.nan).dropna().median()
+    return {'media': m, 'fd': fd, 'fm': fm, 'fs': fs, 'fr': fr, 'f_a1': f_a1}
 
-    if mapes_stl and mapes_a1:
-        inv_stl = 1 / np.mean(mapes_stl)
-        inv_a1 = 1 / np.mean(mapes_a1)
-        peso_stl = inv_stl / (inv_stl + inv_a1)
-    else:
-        peso_stl = 0.7
-    peso_a1 = 1 - peso_stl
+def prev_atual(p, alvo, tudo_map):
+    v = p['media'] * p['fd'].get(alvo.dayofweek, 1.0) * p['fm'].get(alvo.month, 1.0) * p['fr'] * p['fs'].get(sem_mes(alvo), 1.0)
+    a1 = tudo_map.get(alvo - timedelta(days=364))
+    if a1 and a1 > 0 and pd.notna(p['f_a1']):
+        v = 0.7 * v + 0.3 * a1 * p['f_a1']
+    return float(v)
 
-    return {
-        'media': media, 'fator_dow': fator_dow, 'fator_mes': fator_mes, 'fator_semana_mes': fator_semana_mes,
-        'fator_rec': fator_rec, 'fator_a1': fator_a1,
-        'peso_stl': peso_stl, 'peso_a1': peso_a1
-    }
+def nivel_dow(serie, alvo, origem, k=8, desloc=0):
+    o = origem - timedelta(days=desloc)
+    s = serie[(serie['data'] > o - timedelta(days=7 * k)) & (serie['data'] <= o) & (serie['data'].dt.dayofweek == alvo.dayofweek)]['venda_salao']
+    return float(s.median()) if len(s) else None
 
-print('=== SISTEMA DE APRENDIZADO CONTINUO ===')
-print()
+def prever(tr, serie_toda, tudo_map, origem, alvo, p, calib):
+    pa = prev_atual(p, alvo, tudo_map)
+    d8 = nivel_dow(tr, alvo, origem) or pa
+    a1 = tudo_map.get(alvo - timedelta(days=364))
+    base_a1 = nivel_dow(serie_toda, alvo, origem, desloc=364)
+    saz = float(np.clip(a1 / base_a1, 0.7, 1.5)) if a1 and base_a1 and a1 > 0 and base_a1 > 0 else 1.0
+    ds = d8 * saz
+    return {'atual': pa, 'atual_calib': pa * calib['atual'], 'dow8_saz': ds,
+            'dow8_saz_calib': ds * calib['dow8_saz'], 'mix': (d8 + ds * calib['dow8_saz']) / 2}
 
-conn = get_conn()
-df = pd.read_sql('SELECT data, filial, venda_salao, venda_ano1 FROM vendas_diarias ORDER BY data', conn)
-conn.close()
+def calib_de(hist, origem):
+    out = {}
+    for m in ('atual', 'dow8_saz'):
+        h = [r / p for a, p, r in hist[m] if origem - timedelta(days=JANELA_CALIB) < a <= origem and p > 0]
+        out[m] = float(np.clip(np.median(h), *CLIP_CALIB)) if len(h) >= 10 else 1.0
+    return out
 
-df['data'] = pd.to_datetime(df['data'])
-df['filial_curta'] = df['filial'].str.replace('Olive Garden - ', '', regex=False)
-df['dow'] = df['data'].dt.dayofweek
-df['mes'] = df['data'].dt.month
-
-hoje = df['data'].max()
-inicio_proj = hoje + timedelta(days=1)
-
-# ETAPA 1 — Atualizar erros de projecoes passadas
-print('ETAPA 1 — Calculando erros de projecoes passadas...')
+print('=== SISTEMA DE APRENDIZADO CONTINUO (v2) ===\n')
 conn = get_conn()
 cur = conn.cursor()
+vd = pd.read_sql('SELECT data, filial, venda_salao, venda_ano1 FROM vendas_diarias', conn)
+ev = pd.read_sql('SELECT filial, data_inicio, data_fim, tipo, impacto_estimado_pct FROM calendario_eventos', conn)
+vd['data'] = pd.to_datetime(vd['data'])
+vd['fil'] = vd['filial'].map(nome)
+df = vd.groupby(['fil', 'data'], as_index=False)[['venda_salao', 'venda_ano1']].sum(min_count=1)
+df['venda_salao'] = df['venda_salao'].fillna(0).astype(float)
+df['venda_ano1'] = df['venda_ano1'].astype(float)
+hoje = df['data'].max()
 
+# ETAPA 0 - padronizar Tambore no historico de projecoes
+cur.execute("ALTER TABLE projecoes_historico ADD COLUMN IF NOT EXISTS metodo text")
+cur.execute("ALTER TABLE projecoes_historico ADD COLUMN IF NOT EXISTS fator_calib double precision")
+cur.execute("""UPDATE projecoes_historico p SET filial='Tambore'
+               WHERE p.filial IN ('TAM','Olive Garden - Tambore')
+                 AND NOT EXISTS (SELECT 1 FROM projecoes_historico q WHERE q.filial='Tambore'
+                                 AND q.data_projecao=p.data_projecao AND q.data_alvo=p.data_alvo)""")
+print(f'ETAPA 0 - {cur.rowcount} projecoes do Tambore renomeadas para "Tambore"')
+cur.execute("SELECT COUNT(*) FROM projecoes_historico WHERE filial IN ('TAM','Olive Garden - Tambore')")
+print(f'  sobraram {cur.fetchone()[0]} linhas com nome antigo (duplicadas de Tambore, ficam fora das contas)')
+conn.commit()
+
+# ETAPA 1 - erros das projecoes passadas
+print('ETAPA 1 - Calculando erros de projecoes passadas...')
+real_map_all = {(f, d.date()): v for f, d, v in zip(df['fil'], df['data'], df['venda_salao'])}
 cur.execute('SELECT id, filial, data_alvo, valor_projetado FROM projecoes_historico WHERE valor_realizado IS NULL AND data_alvo <= %s', (hoje.date(),))
-pendentes = cur.fetchall()
 atualizados = 0
-for pid, filial, data_alvo, proj in pendentes:
-    filial_full = 'Olive Garden - ' + filial if not filial.startswith('Olive') else filial
-    real_row = df[(df['filial'] == filial_full) & (df['data'].dt.date == data_alvo)]
-    if len(real_row) > 0:
-        real = float(real_row["venda_salao"].values[0])
-        erro_abs = float(abs(proj - real))
-        erro_pct = float((proj - real) / real * 100) if real > 0 else None
-        cur.execute('UPDATE projecoes_historico SET valor_realizado=%s, erro_absoluto=%s, erro_pct=%s WHERE id=%s',
-                   (real, erro_abs, erro_pct, pid))
-        atualizados += 1
+for pid, filial, data_alvo, proj in cur.fetchall():
+    real = real_map_all.get((nome(filial), data_alvo))
+    if real is None:
+        continue
+    proj = float(proj)
+    erro_pct = (proj - real) / real * 100 if real > 0 else None
+    cur.execute('UPDATE projecoes_historico SET valor_realizado=%s, erro_absoluto=%s, erro_pct=%s WHERE id=%s',
+                (float(real), abs(proj - real), erro_pct, pid))
+    atualizados += 1
 conn.commit()
 print(f'  {atualizados} projecoes atualizadas com valores realizados')
 
-# ETAPA 2 — Gerar e salvar projecoes para os proximos 28 dias
-print('ETAPA 2 — Gerando projecoes para proximos 28 dias...')
-inseridos = 0
-# Carregar eventos: datas (excluir do treino) + tipos (ajustar projecao)
-FILIAIS_TODAS = ['Aricanduva','Center Norte','Dom Pedro','Guarulhos GRU2','Guarulhos GRU3','Morumbi']
-conn_ev = get_conn()
-cur_ev = conn_ev.cursor()
-cur_ev.execute("SELECT filial, data_inicio, data_fim, tipo, impacto_estimado_pct FROM calendario_eventos")
-eventos_db = cur_ev.fetchall()
-cur_ev.close()
-conn_ev.close()
-eventos_por_filial = {}
-tipo_por_filial_data = {}
-semente_por_tipo = {}
-for fil_ev, d_ini, d_fim, tipo_ev, imp_ev in eventos_db:
-    fil_curta = fil_ev.replace("Olive Garden - ", "") if fil_ev else None
-    fils = [fil_curta] if fil_curta else FILIAIS_TODAS
-    if tipo_ev and imp_ev is not None:
-        semente_por_tipo[tipo_ev] = 1.0 + float(imp_ev) / 100.0
-    d = d_ini
-    while d <= d_fim:
-        for _f in fils:
-            eventos_por_filial.setdefault(_f, set()).add(d)
-            if tipo_ev:
-                tipo_por_filial_data[(_f, d)] = tipo_ev
-        d = d + timedelta(days=1)
+# eventos
+eventos_por_filial, tipo_por_filial_data, semente_por_tipo = {}, {}, {}
+for _, r in ev.iterrows():
+    fs = [nome(r['filial'])] if pd.notna(r['filial']) and r['filial'] else FILIAIS_TODAS
+    if r['tipo'] and pd.notna(r['impacto_estimado_pct']):
+        semente_por_tipo[r['tipo']] = 1.0 + float(r['impacto_estimado_pct']) / 100.0
+    d = pd.Timestamp(r['data_inicio'])
+    while d <= pd.Timestamp(r['data_fim']):
+        for f in fs:
+            eventos_por_filial.setdefault(f, set()).add(d)
+            if r['tipo']:
+                tipo_por_filial_data[(f, d.date())] = r['tipo']
+        d += timedelta(days=1)
 
-# Aprender o fator empirico por tipo de evento (mediana de real / projecao-base)
+hist_ev = pd.read_sql("""SELECT DISTINCT ON (filial, data_alvo) filial, data_alvo, valor_projetado_base, valor_realizado
+                         FROM projecoes_historico WHERE valor_realizado IS NOT NULL AND valor_projetado_base > 0
+                         ORDER BY filial, data_alvo, data_projecao DESC""", conn)
 fator_por_tipo = {}
-MIN_AMOSTRAS_TIPO = 6
-hist = pd.read_sql("""
-    SELECT DISTINCT ON (filial, data_alvo) filial, data_alvo, valor_projetado_base, valor_realizado
-    FROM projecoes_historico
-    WHERE valor_realizado IS NOT NULL AND valor_projetado_base > 0
-    ORDER BY filial, data_alvo, data_projecao DESC
-""", conn)
-if len(hist):
-    hist["data_alvo"] = pd.to_datetime(hist["data_alvo"]).dt.date
-    hist["filial_curta"] = hist["filial"].str.replace("Olive Garden - ", "", regex=False)
-    hist["tipo"] = hist.apply(lambda r: tipo_por_filial_data.get((r["filial_curta"], r["data_alvo"])), axis=1)
-    hist["ratio"] = hist["valor_realizado"] / hist["valor_projetado_base"]
-    for tp, grp in hist.dropna(subset=["tipo"]).groupby("tipo"):
-        if len(grp) >= MIN_AMOSTRAS_TIPO:
-            fator_por_tipo[tp] = float(grp["ratio"].median())
-print("  Fatores de evento aprendidos:", {k: round(v,3) for k,v in fator_por_tipo.items()})
+if len(hist_ev):
+    hist_ev['data_alvo'] = pd.to_datetime(hist_ev['data_alvo'])
+    hist_ev['tipo'] = [tipo_por_filial_data.get((nome(f), d.date())) for f, d in zip(hist_ev['filial'], hist_ev['data_alvo'])]
+    hist_ev['util'] = hist_ev['data_alvo'].dt.dayofweek < 5
+    hist_ev['ratio'] = hist_ev['valor_realizado'] / hist_ev['valor_projetado_base']
+    h = hist_ev.dropna(subset=['tipo'])
+    h = h[(h['tipo'] != 'feriado') | h['util']]   # feriado aprendido so com feriados em dia util
+    for tp, g in h.groupby('tipo'):
+        if len(g) >= 6:
+            fator_por_tipo[tp] = float(g['ratio'].median())
+print('  Fatores de evento aprendidos:', {k: round(v, 3) for k, v in fator_por_tipo.items()})
 
-for filial in sorted(df['filial_curta'].unique()):
-    dff = df[df['filial_curta'] == filial].copy().sort_values('data')
-    if len(dff) < 60:
+def fator_evento(fil, alvo):
+    tp = tipo_por_filial_data.get((fil, alvo.date()))
+    if not tp:
+        return 1.0, None
+    if tp == 'feriado' and alvo.dayofweek >= 5:
+        return 1.0, tp
+    return fator_por_tipo.get(tp, semente_por_tipo.get(tp, 1.0)), tp
+
+# ETAPA 2 - backtest, escolha do metodo e projecao dos proximos 28 dias
+print('ETAPA 2 - Backtest de 12 semanas, escolha do metodo e projecao dos proximos 28 dias...')
+origens = sorted([hoje - timedelta(days=28 + 7 * k) for k in range(SEMANAS_BT)])
+resumo, bt_rows = [], []
+inseridos = 0
+for fil in sorted(df['fil'].unique()):
+    serie = df[df['fil'] == fil].sort_values('data')
+    excl = eventos_por_filial.get(fil, set())
+    limpo = serie[(serie['venda_salao'] > 0) & (~serie['data'].isin(excl))]
+    tudo_map = dict(zip(serie['data'], serie['venda_salao']))
+    if limpo[limpo['data'] > hoje - timedelta(days=14)].empty:
+        cur.execute('DELETE FROM projecoes_historico WHERE data_projecao=%s AND filial=%s', (hoje.date(), fil))
+        print(f'  {fil}: sem venda de salao nos ultimos 14 dias -> sem projecao ({cur.rowcount} projecoes de hoje removidas)')
         continue
-    m = calcular_modelo_filial(dff, hoje, eventos_por_filial.get(filial, set()))
-    filial_full = 'Olive Garden - ' + filial
-
+    if len(limpo) < 56:
+        print(f'  {fil}: menos de 56 dias de historico -> sem projecao')
+        continue
+    # backtest
+    real_map = dict(zip(limpo['data'], limpo['venda_salao']))
+    hist = {'atual': [], 'dow8_saz': []}
+    erros = {m: [] for m in METODOS}
+    for origem in origens:
+        tr = limpo[limpo['data'] <= origem]
+        if len(tr) < 56 or tr[tr['data'] > origem - timedelta(days=14)].empty:
+            continue
+        p = params_atual(tr, origem)
+        cal = calib_de(hist, origem)
+        for d in range(1, 29):
+            alvo = origem + timedelta(days=d)
+            if alvo not in real_map:
+                continue
+            real = real_map[alvo]
+            pr = prever(tr, serie, tudo_map, origem, alvo, p, cal)
+            hist['atual'].append((alvo, pr['atual'], real))
+            hist['dow8_saz'].append((alvo, pr['dow8_saz'], real))
+            for m in METODOS:
+                erros[m].append((pr[m] - real) / real * 100)
+    stats = {m: (float(np.mean(np.abs(e))), float(np.mean(e)), len(e)) for m, e in erros.items() if e}
+    n_bt = max((s[2] for s in stats.values()), default=0)
+    if n_bt >= MIN_N_ESCOLHA:
+        metodo = min(stats, key=lambda m: stats[m][0] + abs(stats[m][1]))  # erro diario + vies (o vies acumula no fechamento do mes)
+    else:
+        metodo = 'atual_calib'
+    for m, (mape, vies, n) in stats.items():
+        bt_rows.append((fil, 'bt_' + m, mape, n, mape, vies))
+    # projecao a partir de hoje
+    p = params_atual(limpo, hoje)
+    cal = calib_de(hist, hoje)
+    fc = cal['atual'] if metodo == 'atual_calib' else cal['dow8_saz'] if metodo in ('dow8_saz_calib', 'mix') else 1.0
+    soma_nov = 0.0
     for d in range(1, 29):
-        data_alvo = inicio_proj + timedelta(days=d-1)
-        dow_d = data_alvo.weekday()
-        mes_d = data_alvo.month
-        sem_d = 1 if data_alvo.day<=7 else 2 if data_alvo.day<=14 else 3 if data_alvo.day<=21 else 4
-        f_sem = float(m['fator_semana_mes'].get(sem_d, 1.0))
-        p_stl = m['media'] * m['fator_dow'].get(dow_d,1.0) * m['fator_mes'].get(mes_d,1.0) * m['fator_rec'] * f_sem
-        data_ano1 = data_alvo - timedelta(days=364)
-        ano1_row = dff[dff['data'].dt.date == data_ano1.date()]
-        if len(ano1_row) > 0 and ano1_row['venda_salao'].values[0] > 0:
-            p_a1 = ano1_row['venda_salao'].values[0] * m['fator_a1']
-            p_final = p_stl * m['peso_stl'] + p_a1 * m['peso_a1']
-        else:
-            p_final = p_stl
-        base = float(max(p_final, 0))
-        tipo_ev = tipo_por_filial_data.get((filial, data_alvo.date()))
-        fator_ev = fator_por_tipo.get(tipo_ev, semente_por_tipo.get(tipo_ev, 1.0)) if tipo_ev else 1.0
-        valor_proj = base * fator_ev
-        try:
-            sql_ins = "INSERT INTO projecoes_historico (data_projecao, filial, data_alvo, valor_projetado, valor_projetado_base, fator_dow, fator_mes, fator_rec, peso_stl, peso_a1) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (data_projecao, filial, data_alvo) DO NOTHING"
-            cur.execute(sql_ins, (hoje.date(), filial, data_alvo.date(), float(valor_proj), float(base),
-                float(m["fator_dow"].get(dow_d,1.0)), float(m["fator_mes"].get(mes_d,1.0)),
-                float(m["fator_rec"]), float(m["peso_stl"]), float(m["peso_a1"])))
-            if cur.rowcount > 0: inseridos += 1
-        except Exception as e:
-            conn.rollback()
-print(f'  {inseridos} projecoes salvas para os proximos 28 dias')
+        alvo = hoje + timedelta(days=d)
+        base = max(prever(limpo, serie, tudo_map, hoje, alvo, p, cal)[metodo], 0.0)
+        f_ev, tp = fator_evento(fil, alvo)
+        valor = base * f_ev
+        if alvo.month == hoje.month:
+            soma_nov += valor
+        cur.execute("""INSERT INTO projecoes_historico (data_projecao, filial, data_alvo, valor_projetado, valor_projetado_base,
+                         fator_dow, fator_mes, fator_rec, peso_stl, peso_a1, metodo, fator_calib)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (data_projecao, filial, data_alvo) DO UPDATE SET
+                         valor_projetado=EXCLUDED.valor_projetado, valor_projetado_base=EXCLUDED.valor_projetado_base,
+                         fator_dow=EXCLUDED.fator_dow, fator_mes=EXCLUDED.fator_mes, fator_rec=EXCLUDED.fator_rec,
+                         peso_stl=EXCLUDED.peso_stl, peso_a1=EXCLUDED.peso_a1, metodo=EXCLUDED.metodo, fator_calib=EXCLUDED.fator_calib""",
+                    (hoje.date(), fil, alvo.date(), float(valor), float(base),
+                     float(p['fd'].get(alvo.dayofweek, 1.0)), float(p['fm'].get(alvo.month, 1.0)), float(p['fr']),
+                     None, None, metodo, float(fc)))
+        inseridos += 1
+    mape, vies, n = stats.get(metodo, (np.nan, np.nan, 0))
+    resumo.append((fil, metodo, mape, vies, n, fc, soma_nov))
+conn.commit()
+print(f'  {inseridos} projecoes gravadas (novas ou atualizadas) para os proximos 28 dias')
+print(f"\n  {'filial':<16} {'metodo':<15} {'MAPE bt':>8} {'vies bt':>8} {'n':>4} {'calib':>6} {'proj resto do mes':>18}")
+for fil, m, mape, vies, n, fc, s in resumo:
+    print(f'  {fil:<16} {m:<15} {mape:7.1f}% {vies:+7.1f}% {n:4d} {fc:6.3f} {s:18,.0f}'.replace(',', '.'))
 
-# ETAPA 3 — Recalibrar parametros com base no historico de erros
-print('ETAPA 3 — Recalibrando parametros do modelo...')
-sql_stats = "SELECT filial, AVG(ABS(erro_pct)) as mape, AVG(erro_pct) as bias, COUNT(*) as n FROM projecoes_historico WHERE valor_realizado IS NOT NULL AND erro_pct IS NOT NULL GROUP BY filial ORDER BY filial"
-cur.execute(sql_stats)
-stats = cur.fetchall()
-for filial, mape, bias, n in stats:
-    sql = "INSERT INTO modelo_parametros (filial, parametro, valor, amostras, mape_historico, bias_historico) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (filial, parametro) DO UPDATE SET valor=EXCLUDED.valor, amostras=EXCLUDED.amostras, mape_historico=EXCLUDED.mape_historico, bias_historico=EXCLUDED.bias_historico, atualizado_em=CURRENT_TIMESTAMP"
-    cur.execute(sql, (filial, "mape_bias", float(mape) if mape else 0, int(n), float(mape) if mape else 0, float(bias) if bias else 0))
-    if mape and bias:
-        print(f'  {filial}: MAPE={mape:.1f}% | Bias={bias:+.1f}% | n={n}')
+# ETAPA 3 - parametros
+print('\nETAPA 3 - Gravando parametros do modelo...')
+sql = """INSERT INTO modelo_parametros (filial, parametro, valor, amostras, mape_historico, bias_historico)
+         VALUES (%s,%s,%s,%s,%s,%s)
+         ON CONFLICT (filial, parametro) DO UPDATE SET valor=EXCLUDED.valor, amostras=EXCLUDED.amostras,
+           mape_historico=EXCLUDED.mape_historico, bias_historico=EXCLUDED.bias_historico, atualizado_em=CURRENT_TIMESTAMP"""
+for row in bt_rows:
+    cur.execute(sql, row)
+for fil, m, mape, vies, n, fc, s in resumo:
+    cur.execute(sql, (fil, 'fator_calib', fc, n, mape, vies))
+cur.execute("""SELECT filial, AVG(ABS(erro_pct)), AVG(erro_pct), COUNT(*) FROM projecoes_historico
+               WHERE valor_realizado IS NOT NULL AND erro_pct IS NOT NULL AND filial NOT IN ('TAM','Olive Garden - Tambore')
+               GROUP BY filial ORDER BY filial""")
+for fil, mape, vies, n in cur.fetchall():
+    cur.execute(sql, (fil, 'mape_bias', float(mape), int(n), float(mape), float(vies)))
+    print(f'  {fil}: MAPE historico={float(mape):.1f}% | vies={float(vies):+.1f}% | n={n}')
 conn.commit()
 cur.close()
 conn.close()
-print()
-print('Aprendizado concluido!')
+print('\nAprendizado concluido!')
