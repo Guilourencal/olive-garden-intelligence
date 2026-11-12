@@ -1143,31 +1143,22 @@ elif aba_sel == "Vendas":
                 df_hist_proj["dow"] = df_hist_proj["data"].dt.dayofweek
                 df_hist_proj["mes_n"] = df_hist_proj["data"].dt.month
                 _proj_rest = 0
+                # Salao, dias restantes = modelo calibrado (aprender_modelo.py -> projecoes_historico, rodada mais recente).
+                # Sazonalidade por dia da semana, correcao de vies e ajuste de patamar ficam no modelo.
+                # Loja sem projecao (ex.: GRU2, encerrada em 25/10) fica com zero.
+                try:
+                    _conn_pm = get_conn()
+                    _df_pm = pd.read_sql("""SELECT filial, data_alvo, valor_projetado FROM projecoes_historico
+                                            WHERE data_projecao = (SELECT MAX(data_projecao) FROM projecoes_historico)""", _conn_pm)
+                    _conn_pm.close()
+                except Exception:
+                    _df_pm = pd.DataFrame(columns=["filial", "data_alvo", "valor_projetado"])
+                _df_pm["data_alvo"] = pd.to_datetime(_df_pm["data_alvo"])
+                _ini_rest = pd.Timestamp(_ano_proj, _mes_proj, _dias_real_proj) + pd.Timedelta(days=1)
+                _fim_rest = pd.Timestamp(_ano_proj, _mes_proj, _dias_no_mes_proj)
                 for _fil_p in filiais_sel:
-                    _dff_p = df_hist_proj[df_hist_proj["filial_curta"] == _fil_p].copy()
-                    if len(_dff_p) < 30:
-                        continue
-                    _clean_p = []
-                    for _dw in _dff_p["dow"].unique():
-                        _g = _dff_p[_dff_p["dow"] == _dw]
-                        _q1 = _g["venda_salao"].quantile(0.10)
-                        _q3 = _g["venda_salao"].quantile(0.90)
-                        _iqr = _q3 - _q1
-                        _clean_p.append(_g[(_g["venda_salao"] >= _q1 - 1.5*_iqr) & (_g["venda_salao"] <= _q3 + 1.5*_iqr)])
-                    _dff_c = pd.concat(_clean_p)
-                    _media_p = _dff_c["venda_salao"].mean()
-                    _fdow_p = _dff_c.groupby("dow")["venda_salao"].mean() / _media_p
-                    _fmes_p = _dff_c.groupby("mes_n")["venda_salao"].mean() / _media_p
-                    # Tendencia recente: usa so o mes atual para evitar contaminacao por eventos passados (Copa etc)
-                    _df_mes_rec = _dff_c[(_dff_c["data"].dt.month == _mes_proj) & (_dff_c["data"].dt.year == _ano_proj)]
-                    if len(_df_mes_rec) >= 7:
-                        _frec_p = _df_mes_rec["venda_salao"].mean() / _media_p
-                    else:
-                        _frec_p = _dff_c[_dff_c["data"] >= _dff_c["data"].max() - pd.Timedelta(days=28)]["venda_salao"].mean() / _media_p
-                    _frec_p = float(_np_proj.clip(_frec_p, 0.85, 1.15))
-                    for _d in range(_dias_real_proj + 1, _dias_no_mes_proj + 1):
-                        _dt = pd.Timestamp(_ano_proj, _mes_proj, _d)
-                        _proj_rest += _media_p * _fdow_p.get(_dt.dayofweek, 1.0) * _fmes_p.get(_mes_proj, 1.0) * _frec_p
+                    _nome_pm = "Tambore" if _fil_p in ("TAM", "Tambore", "Tambor\u00e9") else _fil_p
+                    _proj_rest += float(_df_pm[(_df_pm["filial"] == _nome_pm) & (_df_pm["data_alvo"] >= _ini_rest) & (_df_pm["data_alvo"] <= _fim_rest)]["valor_projetado"].sum())
                 proj_total = _venda_real_proj + _proj_rest
 
             # Layout 2x3 — grid CSS
@@ -1217,7 +1208,34 @@ elif aba_sel == "Vendas":
                     _kt_proj = _kt_liq_mtd + (_kt_liq_mtd / _kt_dias * (_dias_no_mes_ve - _kt_dias)) if _kt_dias > 0 else 0
                 except:
                     _kt_proj = 0
-                proj_total_ve = proj_total + fat_if_mtd + proj_if_ve + _kt_proj if "proj_total" in dir() else fat_total_mtd
+                # Delivery pelo modelo (projecoes_delivery): realizado do mes + projecao por dia da semana
+                try:
+                    _fim_mes_dl = pd.Timestamp(_hoje_ve2.year, _hoje_ve2.month, _dias_no_mes_ve)
+                    _ini_mes_dl = _fim_mes_dl.replace(day=1)
+                    _conn_dl = get_conn()
+                    _df_dlp = pd.read_sql("""SELECT canal, filial, SUM(valor_projetado) AS v FROM projecoes_delivery
+                                              WHERE data_projecao = (SELECT MAX(data_projecao) FROM projecoes_delivery)
+                                                AND data_alvo BETWEEN %s AND %s GROUP BY canal, filial""",
+                                          _conn_dl, params=(_ini_mes_dl.date(), _fim_mes_dl.date()))
+                    _df_ifr = pd.read_sql("SELECT filial, SUM(faturamento) AS v FROM ifood_diario WHERE data BETWEEN %s AND %s GROUP BY filial",
+                                          _conn_dl, params=(_ini_mes_dl.date(), _fim_mes_dl.date()))
+                    _cur_dl = _conn_dl.cursor()
+                    _cur_dl.execute("SELECT COALESCE(SUM(vendas_itens),0) FROM keeta_diario WHERE data BETWEEN %s AND %s", (_ini_mes_dl.date(), _fim_mes_dl.date()))
+                    _kt_real_m = float(_cur_dl.fetchone()[0])
+                    _conn_dl.close()
+                    def _nm_if(f):
+                        k = str(f).upper()
+                        for _c, _n in (("MORUMBI", "Morumbi"), ("CENTER NORTE", "Center Norte"), ("DOM PEDRO", "Dom Pedro"), ("ARICANDUVA", "Aricanduva"), ("TAMBOR", "Tambore")):
+                            if _c in k:
+                                return _n
+                        return None
+                    _sel_if = {("Tambore" if f in ("TAM", "Tambore", "Tambor\u00e9") else f) for f in filiais_sel}
+                    _if_real_m = float(_df_ifr[_df_ifr["filial"].map(_nm_if).isin(_sel_if)]["v"].sum())
+                    _if_proj_m = float(_df_dlp[(_df_dlp["canal"] == "ifood") & (_df_dlp["filial"].isin(_sel_if))]["v"].sum())
+                    _kt_proj_m = float(_df_dlp[_df_dlp["canal"] == "keeta"]["v"].sum())
+                    proj_total_ve = proj_total + _if_real_m + _if_proj_m + _kt_real_m + _kt_proj_m
+                except Exception:
+                    proj_total_ve = proj_total + fat_if_mtd + proj_if_ve + _kt_proj if "proj_total" in dir() else fat_total_mtd
                 # Budget fixo da tabela projecoes_gerenciais (nao oscila)
                 try:
                     _conn_budg = get_conn()

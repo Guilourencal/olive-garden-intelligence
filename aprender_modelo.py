@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-# aprender_modelo.py v2 (09/11/2026)
+# aprender_modelo.py v3 (12/11/2026)
+# v3: ajuste de patamar (quebra estrutural, ex.: GRU3 apos fechamento do GRU2),
+#     projecao de iFood (por loja) e Keeta (rede) por dia da semana em projecoes_delivery,
+#     e fechamento do mes por loja (salao + iFood + Keeta) no fim da rodada
+# v2 (09/11/2026):
 # - Tambore entra no modelo (TAM / Olive Garden - Tambore -> 'Tambore')
 # - Calibracao automatica: a cada rodada, backtest de 12 semanas por filial escolhe o metodo de menor erro
 #   e corrige o vies pelo erro das ultimas 8 semanas
 # - Loja sem venda de salao nos ultimos 14 dias nao recebe projecao (ex.: GRU2 zerada)
 # - Feriado so recebe fator de evento em dia util (seg-sex); feriado em sab/dom fica com fator 1
-import warnings; warnings.filterwarnings("ignore")
+import warnings, unicodedata; warnings.filterwarnings("ignore")
 import pandas as pd, numpy as np
 from datetime import timedelta
 from db import get_conn
@@ -16,6 +20,9 @@ JANELA_CALIB = 56      # dias de erro usados para corrigir o vies
 CLIP_CALIB = (0.7, 1.3)
 SEMANAS_BT = 12        # semanas de backtest para escolher o metodo
 MIN_N_ESCOLHA = 100    # com menos amostras, usa atual_calib
+JANELA_NIVEL = 14      # dias usados para detectar mudanca de patamar
+LIMIAR_NIVEL = 0.12    # so ajusta o patamar se o erro recente passar de 12%
+CLIP_NIVEL = (0.75, 1.35)
 
 def nome(f):
     f = str(f).replace('Olive Garden - ', '')
@@ -63,7 +70,7 @@ def calib_de(hist, origem):
         out[m] = float(np.clip(np.median(h), *CLIP_CALIB)) if len(h) >= 10 else 1.0
     return out
 
-print('=== SISTEMA DE APRENDIZADO CONTINUO (v2) ===\n')
+print('=== SISTEMA DE APRENDIZADO CONTINUO (v3) ===\n')
 conn = get_conn()
 cur = conn.cursor()
 vd = pd.read_sql('SELECT data, filial, venda_salao, venda_ano1 FROM vendas_diarias', conn)
@@ -162,6 +169,7 @@ for fil in sorted(df['fil'].unique()):
     # backtest
     real_map = dict(zip(limpo['data'], limpo['venda_salao']))
     hist = {'atual': [], 'dow8_saz': []}
+    hist_all = {m: [] for m in METODOS}
     erros = {m: [] for m in METODOS}
     for origem in origens:
         tr = limpo[limpo['data'] <= origem]
@@ -179,6 +187,7 @@ for fil in sorted(df['fil'].unique()):
             hist['dow8_saz'].append((alvo, pr['dow8_saz'], real))
             for m in METODOS:
                 erros[m].append((pr[m] - real) / real * 100)
+                hist_all[m].append((alvo, pr[m], real))
     stats = {m: (float(np.mean(np.abs(e))), float(np.mean(e)), len(e)) for m, e in erros.items() if e}
     n_bt = max((s[2] for s in stats.values()), default=0)
     if n_bt >= MIN_N_ESCOLHA:
@@ -191,10 +200,23 @@ for fil in sorted(df['fil'].unique()):
     p = params_atual(limpo, hoje)
     cal = calib_de(hist, hoje)
     fc = cal['atual'] if metodo == 'atual_calib' else cal['dow8_saz'] if metodo in ('dow8_saz_calib', 'mix') else 1.0
+    # ajuste de patamar: compara as ultimas 2 semanas reais com o que o modelo de HOJE (mesmos parametros
+    # usados na projecao) daria para esses dias; se o modelo ja se adaptou, a razao volta para perto de 1
+    rec = []
+    for alvo_r in sorted(real_map):
+        if hoje - timedelta(days=JANELA_NIVEL) < alvo_r <= hoje:
+            pr_r = prever(limpo, serie, tudo_map, hoje, alvo_r, p, cal)[metodo]
+            if pr_r > 0:
+                rec.append(real_map[alvo_r] / pr_r)
+    nivel = 1.0
+    nv = float(np.median(rec)) if rec else 1.0
+    if len(rec) >= 10:
+        if abs(nv - 1) > LIMIAR_NIVEL:
+            nivel = float(np.clip(nv, *CLIP_NIVEL))
     soma_nov = 0.0
     for d in range(1, 29):
         alvo = hoje + timedelta(days=d)
-        base = max(prever(limpo, serie, tudo_map, hoje, alvo, p, cal)[metodo], 0.0)
+        base = max(prever(limpo, serie, tudo_map, hoje, alvo, p, cal)[metodo], 0.0) * nivel
         f_ev, tp = fator_evento(fil, alvo)
         valor = base * f_ev
         if alvo.month == hoje.month:
@@ -208,15 +230,15 @@ for fil in sorted(df['fil'].unique()):
                          peso_stl=EXCLUDED.peso_stl, peso_a1=EXCLUDED.peso_a1, metodo=EXCLUDED.metodo, fator_calib=EXCLUDED.fator_calib""",
                     (hoje.date(), fil, alvo.date(), float(valor), float(base),
                      float(p['fd'].get(alvo.dayofweek, 1.0)), float(p['fm'].get(alvo.month, 1.0)), float(p['fr']),
-                     None, None, metodo, float(fc)))
+                     None, None, metodo, float(fc * nivel)))
         inseridos += 1
     mape, vies, n = stats.get(metodo, (np.nan, np.nan, 0))
-    resumo.append((fil, metodo, mape, vies, n, fc, soma_nov))
+    resumo.append((fil, metodo, mape, vies, n, fc * nivel, soma_nov, nivel, nv))
 conn.commit()
 print(f'  {inseridos} projecoes gravadas (novas ou atualizadas) para os proximos 28 dias')
-print(f"\n  {'filial':<16} {'metodo':<15} {'MAPE bt':>8} {'vies bt':>8} {'n':>4} {'calib':>6} {'proj resto do mes':>18}")
-for fil, m, mape, vies, n, fc, s in resumo:
-    print(f'  {fil:<16} {m:<15} {mape:7.1f}% {vies:+7.1f}% {n:4d} {fc:6.3f} {s:18,.0f}'.replace(',', '.'))
+print(f"\n  {'filial':<16} {'metodo':<15} {'MAPE bt':>8} {'vies bt':>8} {'n':>4} {'calib':>6} {'real/mod 14d':>12} {'patamar':>8} {'proj resto do mes':>18}")
+for fil, m, mape, vies, n, fc, s, nv, nb in resumo:
+    print(f'  {fil:<16} {m:<15} {mape:7.1f}% {vies:+7.1f}% {n:4d} {fc:6.3f} {nb:12.3f} {nv:8.3f} {s:18,.0f}'.replace(',', '.'))
 
 # ETAPA 3 - parametros
 print('\nETAPA 3 - Gravando parametros do modelo...')
@@ -226,8 +248,9 @@ sql = """INSERT INTO modelo_parametros (filial, parametro, valor, amostras, mape
            mape_historico=EXCLUDED.mape_historico, bias_historico=EXCLUDED.bias_historico, atualizado_em=CURRENT_TIMESTAMP"""
 for row in bt_rows:
     cur.execute(sql, row)
-for fil, m, mape, vies, n, fc, s in resumo:
+for fil, m, mape, vies, n, fc, s, nv, nb in resumo:
     cur.execute(sql, (fil, 'fator_calib', fc, n, mape, vies))
+    cur.execute(sql, (fil, 'fator_patamar', nv, n, mape, vies))
 cur.execute("""SELECT filial, AVG(ABS(erro_pct)), AVG(erro_pct), COUNT(*) FROM projecoes_historico
                WHERE valor_realizado IS NOT NULL AND erro_pct IS NOT NULL AND filial NOT IN ('TAM','Olive Garden - Tambore')
                GROUP BY filial ORDER BY filial""")
@@ -235,6 +258,76 @@ for fil, mape, vies, n in cur.fetchall():
     cur.execute(sql, (fil, 'mape_bias', float(mape), int(n), float(mape), float(vies)))
     print(f'  {fil}: MAPE historico={float(mape):.1f}% | vies={float(vies):+.1f}% | n={n}')
 conn.commit()
+
+# ETAPA 4 - delivery por dia da semana (iFood por loja, Keeta rede) -> projecoes_delivery
+print('\nETAPA 4 - Projetando delivery (iFood por loja e Keeta rede) por dia da semana...')
+cur.execute("""CREATE TABLE IF NOT EXISTS projecoes_delivery (
+                 id SERIAL PRIMARY KEY, data_projecao DATE NOT NULL, canal VARCHAR(20) NOT NULL, filial VARCHAR(50) NOT NULL,
+                 data_alvo DATE NOT NULL, valor_projetado DOUBLE PRECISION, fator_ritmo DOUBLE PRECISION,
+                 criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE (data_projecao, canal, filial, data_alvo))""")
+def nome_ifood(f):
+    k = unicodedata.normalize('NFKD', str(f)).encode('ascii', 'ignore').decode().upper()
+    for chave, n in (('MORUMBI', 'Morumbi'), ('CENTER NORTE', 'Center Norte'), ('DOM PEDRO', 'Dom Pedro'), ('ARICANDUVA', 'Aricanduva'), ('TAMBOR', 'Tambore')):
+        if chave in k:
+            return n
+    return None
+ifd = pd.read_sql('SELECT data, filial, faturamento FROM ifood_diario', conn)
+ifd['fil'] = ifd['filial'].map(nome_ifood)
+ifd = ifd.dropna(subset=['fil']).groupby(['fil', 'data'], as_index=False)['faturamento'].sum().rename(columns={'faturamento': 'v'})
+ifd['canal'] = 'ifood'
+kt = pd.read_sql("SELECT data, vendas_itens AS v FROM keeta_diario WHERE filial='REDE'", conn)
+kt['fil'] = 'REDE'; kt['canal'] = 'keeta'
+dl = pd.concat([ifd, kt[['fil', 'data', 'v', 'canal']]])
+dl['data'] = pd.to_datetime(dl['data']); dl['v'] = dl['v'].astype(float)
+SQL_DL = """INSERT INTO projecoes_delivery (data_projecao, canal, filial, data_alvo, valor_projetado, fator_ritmo)
+            VALUES (%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (data_projecao, canal, filial, data_alvo) DO UPDATE SET
+              valor_projetado=EXCLUDED.valor_projetado, fator_ritmo=EXCLUDED.fator_ritmo"""
+n_dl = 0
+for (canal, fil), g in dl.groupby(['canal', 'fil']):
+    fim_s = g['data'].max()
+    jan = g[(g['data'] > fim_s - timedelta(days=56)) & (g['v'] > 0)]
+    if len(jan) < 5:
+        continue
+    perfil = jan.groupby(jan['data'].dt.dayofweek)['v'].mean()
+    base_geral = jan['v'].mean()
+    pf = lambda d: float(perfil.get(d.dayofweek, base_geral))
+    ult = jan[jan['data'] > fim_s - timedelta(days=14)]
+    esp = sum(pf(d) for d in ult['data'])
+    ritmo = float(np.clip(ult['v'].sum() / esp, 0.7, 1.5)) if esp > 0 else 1.0
+    for d in range(1, 29):
+        alvo = fim_s + timedelta(days=d)
+        cur.execute(SQL_DL, (hoje.date(), canal, fil, alvo.date(), pf(alvo) * ritmo, ritmo))
+        n_dl += 1
+    print(f'  {canal:<6} {fil:<14} dados ate {fim_s.date()} | ritmo {ritmo:.3f}')
+conn.commit()
+print(f'  {n_dl} projecoes de delivery gravadas')
+
+# FECHAMENTO DO MES (mesmo calculo do dash e do report)
+ini_mes = hoje.replace(day=1); fim_mes = (ini_mes + pd.offsets.MonthEnd(0))
+sal_real = df[(df['data'] >= ini_mes) & (df['data'] <= hoje)].groupby('fil')['venda_salao'].sum()
+cur.execute('SELECT filial, SUM(valor_projetado) FROM projecoes_historico WHERE data_projecao=%s AND data_alvo > %s AND data_alvo <= %s GROUP BY filial',
+            (hoje.date(), hoje.date(), fim_mes.date()))
+sal_proj = {f: float(v) for f, v in cur.fetchall()}
+dl_mes = dl[(dl['data'] >= ini_mes) & (dl['data'] <= fim_mes)]
+dl_real = dl_mes.groupby(['canal', 'fil'])['v'].sum()
+cur.execute("""SELECT canal, filial, SUM(valor_projetado) FROM projecoes_delivery
+               WHERE data_projecao=%s AND data_alvo <= %s GROUP BY canal, filial""", (hoje.date(), fim_mes.date()))
+dl_proj = {(c, f): float(v) for c, f, v in cur.fetchall()}
+print(f'\n=== FECHAMENTO {ini_mes:%m/%Y} PELO MODELO (salao + iFood + Keeta) | dados ate {hoje:%d/%m} ===')
+print(f"  {'filial':<16} {'salao real':>12} {'salao proj':>12} {'iFood real':>11} {'iFood proj':>11} {'total mes':>13}")
+tot = 0.0
+for fil in sorted(set(sal_real.index) | set(sal_proj)):
+    sr, sp = float(sal_real.get(fil, 0)), sal_proj.get(fil, 0.0)
+    ir, ip = float(dl_real.get(('ifood', fil), 0)), dl_proj.get(('ifood', fil), 0.0)
+    t = sr + sp + ir + ip; tot += t
+    if t > 0:
+        print(f'  {fil:<16} {sr:12,.0f} {sp:12,.0f} {ir:11,.0f} {ip:11,.0f} {t:13,.0f}'.replace(',', '.'))
+kr, kp = float(dl_real.get(('keeta', 'REDE'), 0)), dl_proj.get(('keeta', 'REDE'), 0.0)
+tot += kr + kp
+print(f"  {'Keeta (rede)':<16} {'':>12} {'':>12} {kr:11,.0f} {kp:11,.0f} {kr + kp:13,.0f}".replace(',', '.'))
+print(f"  {'REDE':<16} {'':>12} {'':>12} {'':>11} {'':>11} {tot:13,.0f}".replace(',', '.'))
+
 cur.close()
 conn.close()
 print('\nAprendizado concluido!')
