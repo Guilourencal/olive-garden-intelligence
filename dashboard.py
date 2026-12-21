@@ -1,4 +1,4 @@
-﻿import streamlit as st
+import streamlit as st
 from db import get_conn, get_conn_ro
 import os
 from dotenv import load_dotenv
@@ -349,215 +349,260 @@ with st.sidebar:
     )
 
 if aba_sel == "Reviews":
-    st.markdown('<div style="font-weight:800; font-size:26px; color:#3D2B1F; letter-spacing:0.08em; text-transform:uppercase; margin-bottom:4px;">Reviews & Reputacao</div>', unsafe_allow_html=True)
+    import unicodedata as _ud
+    st.markdown('<div style="font-weight:800; font-size:26px; color:#3D2B1F; letter-spacing:0.08em; text-transform:uppercase; margin-bottom:4px;">Reclamações · Google e Redes Sociais</div>', unsafe_allow_html=True)
+    st.markdown('<div style="font-size:12px;color:#8B7A5A;margin-bottom:14px;">Controle das reclamações públicas captadas pelo Buzzmonitor (Google e Instagram). Volume baixo: cada caso grave aparece individualmente; comparações entre lojas usam janelas de semanas e são proporcionais ao movimento (por 10 mil clientes).</div>', unsafe_allow_html=True)
+
+    def _sem_acento(s):
+        return _ud.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower().strip()
+    _CRIT = {"intoxicacao alimentar", "ma conduta", "cobranca duplicada", "manuseio do alimento", "produto revirado ou vazando"}
+    _UN_ORD = ["Morumbi", "Center Norte", "Dom Pedro", "Aricanduva", "Tambore", "Guarulhos GRU3", "Guarulhos GRU2"]
+    _UN_NOME = {"Tambore": "Tamboré", "Guarulhos GRU3": "GRU3", "Guarulhos GRU2": "GRU2 (encerrado 25/10)"}
+    _UN_FILIAL = {"Morumbi": "Olive Garden - Morumbi", "Center Norte": "Olive Garden - Center Norte", "Dom Pedro": "Olive Garden - Dom Pedro",
+                  "Aricanduva": "Olive Garden - Aricanduva", "Guarulhos GRU3": "Olive Garden - Guarulhos GRU3", "Guarulhos GRU2": "Olive Garden - Guarulhos GRU2", "Tambore": "TAM"}
+    _nm = lambda u: _UN_NOME.get(u, u) if u else "Sem loja"
 
     df_recl = df_reclamacoes.copy()
     df_recl["data"] = pd.to_datetime(df_recl["data"])
+    df_recl["unidade_curta"] = df_recl["unidade_curta"].fillna("").astype(str)
+    _c = df_recl["canal"].fillna("").map(_sem_acento)
+    df_recl["canal_n"] = _c.map(lambda x: "Google" if ("google" in x or "avalia" in x) else ("Instagram" if "instagram" in x else "Outro"))
+    df_recl["tema"] = df_recl["tema"].fillna("Sem tema")
+    df_recl["subtema"] = df_recl["subtema"].fillna("—")
+    df_recl["critica"] = df_recl["subtema"].map(_sem_acento).isin(_CRIT)
 
-    # Filtros
-    col_f1, col_f2, col_f3 = st.columns(3)
-    with col_f1:
-        unidades_disp = ["Todas"] + sorted(df_recl["unidade_curta"].dropna().unique().tolist())
-        unidade_recl = st.selectbox("Unidade:", unidades_disp, key="recl_unidade")
-    with col_f2:
-        temas_disp = ["Todos"] + sorted(df_recl["tema"].dropna().unique().tolist())
-        tema_recl = st.selectbox("Tema:", temas_disp, key="recl_tema")
-    with col_f3:
-        canais_disp = ["Todos"] + sorted(df_recl["canal"].dropna().unique().tolist())
-        canal_recl = st.selectbox("Canal:", canais_disp, key="recl_canal")
+    if len(df_recl) == 0:
+        st.info("Nenhuma reclamação no banco.")
+    else:
+        fim = df_recl["data"].max().normalize()
+        # Filtros
+        f1, f2, f3, f4 = st.columns([1.3, 1, 1, 1])
+        with f1:
+            per = st.radio("Período:", ["4 semanas", "8 semanas", "12 semanas", "Ano"], index=1, horizontal=True, key="recl_per")
+        sem = {"4 semanas": 4, "8 semanas": 8, "12 semanas": 12}.get(per)
+        ini = (fim - pd.Timedelta(weeks=sem) + pd.Timedelta(days=1)) if sem else pd.Timestamp(fim.year, 1, 1)
+        dur = fim - ini + pd.Timedelta(days=1)
+        ini_ant, fim_ant = ini - dur, ini - pd.Timedelta(days=1)
+        with f2:
+            un_disp = ["Todas"] + [u for u in _UN_ORD if (df_recl["unidade_curta"] == u).any()] + (["Sem loja"] if (df_recl["unidade_curta"] == "").any() else [])
+            un_sel = st.selectbox("Unidade:", un_disp, format_func=lambda u: u if u in ("Todas", "Sem loja") else _nm(u), key="recl_unidade")
+        with f3:
+            tema_sel = st.selectbox("Tema:", ["Todos"] + sorted(df_recl["tema"].unique().tolist()), key="recl_tema")
+        with f4:
+            canal_sel = st.selectbox("Canal:", ["Todos", "Google", "Instagram"], key="recl_canal")
 
-    df_rf = df_recl.copy()
-    if unidade_recl != "Todas":
-        df_rf = df_rf[df_rf["unidade_curta"] == unidade_recl]
-    if tema_recl != "Todos":
-        df_rf = df_rf[df_rf["tema"] == tema_recl]
-    if canal_recl != "Todos":
-        df_rf = df_rf[df_rf["canal"] == canal_recl]
+        def _filt(d, usar_un=True):
+            if tema_sel != "Todos": d = d[d["tema"] == tema_sel]
+            if canal_sel != "Todos": d = d[d["canal_n"] == canal_sel]
+            if usar_un and un_sel != "Todas": d = d[d["unidade_curta"] == ("" if un_sel == "Sem loja" else un_sel)]
+            return d
+        base = _filt(df_recl)
+        atual = base[(base["data"] >= ini) & (base["data"] <= fim)]
+        ant = base[(base["data"] >= ini_ant) & (base["data"] <= fim_ant)]
+        dfmt = lambda d: d.strftime("%d/%m/%y")
+        st.markdown(f'<div style="font-size:11px;color:#8B7A5A;margin:2px 0 10px 0;">Período: {dfmt(ini)} a {dfmt(fim)} (último dado importado) · comparado com {dfmt(ini_ant)} a {dfmt(fim_ant)}</div>', unsafe_allow_html=True)
+
+        @st.cache_data(ttl=900)
+        def _gcs_diarios():
+            from db import get_conn
+            _cn = get_conn()
+            try:
+                g = pd.read_sql("SELECT data, filial, COALESCE(gc_salao,0)+COALESCE(gc_dlv,0)+COALESCE(gc_togo,0) AS gcs FROM vendas_diarias WHERE data >= '2025-01-01'", _cn)
+            finally:
+                _cn.close()
+            g["data"] = pd.to_datetime(g["data"])
+            return g
+        try:
+            _g = _gcs_diarios()
+        except Exception:
+            _g = pd.DataFrame(columns=["data", "filial", "gcs"])
+        def _gcs(un, a, b):
+            f = _UN_FILIAL.get(un)
+            s = _g[(_g["filial"] == f) & (_g["data"] >= a) & (_g["data"] <= b)]["gcs"].sum() if f else 0
+            return float(s)
+
+        # BLOCO 1 — RESUMO E ALERTAS
+        with st.container(border=True):
+            st.markdown('<div class="section-title">Resumo do período</div>', unsafe_allow_html=True)
+            n, n0 = len(atual), len(ant)
+            crit = atual[atual["critica"]]
+            notas = atual["avaliacao"].dropna()
+            gc_tot = sum(_gcs(u, ini, fim) for u in _UN_ORD) if un_sel == "Todas" else _gcs(un_sel, ini, fim)
+            por10k = n / gc_tot * 10000 if gc_tot else None
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Reclamações", n, delta=(n - n0) if n0 or n else None, delta_color="inverse", help="Diferença contra o período anterior de mesma duração")
+            k2.metric("Por 10 mil clientes", f"{por10k:.2f}".replace(".", ",") if por10k is not None else "—", help="Reclamações ÷ GCs (salão + delivery) do período × 10.000")
+            k3.metric("Casos críticos", len(crit), help="Intoxicação alimentar, má conduta, cobrança duplicada, manuseio do alimento, produto revirado/vazando")
+            k4.metric("Nota média (Google)", f"{notas.mean():.1f}".replace(".", ",") if len(notas) else "—", help="Só avaliações com estrelas; Instagram não tem nota")
+            k5.metric("Google · Instagram", f"{(atual['canal_n'] == 'Google').sum()} · {(atual['canal_n'] == 'Instagram').sum()}")
+
+            alertas = []
+            for _, r in crit.sort_values("data", ascending=False).iterrows():
+                alertas.append(("#8B2E2E", f'<b>Caso crítico · {_nm(r["unidade_curta"])}</b> · {r["subtema"]} · {dfmt(r["data"])} ({r["canal_n"]})'))
+            if un_sel == "Todas":
+                for u in _UN_ORD:
+                    a_, b_ = (atual["unidade_curta"] == u).sum(), (ant["unidade_curta"] == u).sum()
+                    if a_ >= 3 and a_ >= 2 * max(b_, 1):
+                        alertas.append(("#B8923A", f'<b>{_nm(u)}</b>: {a_} reclamações no período, contra {b_} no período anterior'))
+            rec = atual[atual["subtema"] != "—"].groupby(["unidade_curta", "subtema"]).size().reset_index(name="q")
+            for _, r in rec[rec["q"] >= 3].sort_values("q", ascending=False).iterrows():
+                alertas.append(("#B8923A", f'<b>Recorrente · {_nm(r["unidade_curta"])}</b>: "{r["subtema"]}" apareceu {r["q"]} vezes no período'))
+            if alertas:
+                html_a = "".join(f'<div style="padding:7px 10px;margin:4px 0;border-left:4px solid {c};background:#FBF7EF;font-size:12.5px;color:#3D2B1F;border-radius:4px;">{t}</div>' for c, t in alertas[:12])
+                st.markdown(f'<div style="margin-top:6px;"><div style="font-size:11px;font-weight:700;color:#8B9A2E;margin-bottom:2px;">ALERTAS</div>{html_a}</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div style="font-size:12px;color:#2e6b3e;margin-top:6px;">Sem casos críticos, lojas em alta ou problemas recorrentes no período.</div>', unsafe_allow_html=True)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # BLOCO 2 — PLACAR POR LOJA
+        with st.container(border=True):
+            st.markdown('<div class="section-title">Placar por loja</div>', unsafe_allow_html=True)
+            st.markdown('<div style="font-size:11px;color:#8B7A5A;margin-bottom:6px;">Ordenado por reclamações por 10 mil clientes no período (respeita os filtros de tema e canal).</div>', unsafe_allow_html=True)
+            b_all = _filt(df_recl, usar_un=False)
+            at_all = b_all[(b_all["data"] >= ini) & (b_all["data"] <= fim)]
+            an_all = b_all[(b_all["data"] >= ini_ant) & (b_all["data"] <= fim_ant)]
+            linhas = []
+            for u in _UN_ORD + [""]:
+                du, d0 = at_all[at_all["unidade_curta"] == u], an_all[an_all["unidade_curta"] == u]
+                if len(du) == 0 and len(d0) == 0:
+                    continue
+                g = _gcs(u, ini, fim) if u else 0
+                linhas.append(dict(u=u, n=len(du), n0=len(d0), r=(len(du) / g * 10000) if g else None,
+                                   tema=du["tema"].value_counts().index[0] if len(du) else "—",
+                                   sub=du[du["subtema"] != "—"]["subtema"].value_counts().index[0] if (du["subtema"] != "—").any() else "—",
+                                   nota=du["avaliacao"].dropna().mean() if du["avaliacao"].notna().any() else None, crit=int(du["critica"].sum())))
+            linhas.sort(key=lambda x: (x["u"] == "", -(x["r"] if x["r"] is not None else -1)))
+            hdr = '<div style="display:flex;gap:10px;padding:4px 0;border-bottom:2px solid #3D2B1F;font-size:9px;color:#8B7A5A;letter-spacing:0.05em;"><div style="flex:2">LOJA</div><div style="flex:1;text-align:right">RECL.</div><div style="flex:1;text-align:right">ANTES</div><div style="flex:1.2;text-align:right">POR 10 MIL</div><div style="flex:1;text-align:right">NOTA</div><div style="flex:1;text-align:right">CRÍTICOS</div><div style="flex:1.6;padding-left:10px">TEMA #1</div><div style="flex:2.4">DOR PRINCIPAL</div></div>'
+            rows = ""
+            for x in linhas:
+                d = x["n"] - x["n0"]
+                cor_d = "#8B2E2E" if d > 0 else "#2e6b3e" if d < 0 else "#8B7A5A"
+                r_txt = f"{x['r']:.2f}".replace(".", ",") if x["r"] is not None else "—"
+                n_txt = f"{x['nota']:.1f}".replace(".", ",") if x["nota"] is not None else "—"
+                seta = f'<span style="color:{cor_d};font-size:10px;"> {"▲" if d > 0 else "▼" if d < 0 else "="}</span>'
+                rows += (f'<div style="display:flex;gap:10px;padding:8px 0;border-bottom:1px solid #e8ddc8;font-size:12px;color:#3D2B1F;align-items:center;">'
+                         f'<div style="flex:2;font-weight:700">{_nm(x["u"])}</div>'
+                         f'<div style="flex:1;text-align:right;font-weight:700">{x["n"]}{seta}</div>'
+                         f'<div style="flex:1;text-align:right;color:#8B7A5A">{x["n0"]}</div>'
+                         f'<div style="flex:1.2;text-align:right">{r_txt}</div>'
+                         f'<div style="flex:1;text-align:right">{n_txt}</div>'
+                         f'<div style="flex:1;text-align:right;color:{"#8B2E2E" if x["crit"] else "#8B7A5A"};font-weight:{"800" if x["crit"] else "400"}">{x["crit"]}</div>'
+                         f'<div style="flex:1.6;padding-left:10px;font-size:11px">{x["tema"]}</div>'
+                         f'<div style="flex:2.4;font-size:11px">{x["sub"]}</div></div>')
+            st.markdown(hdr + (rows or '<div style="font-size:12px;color:#8B7A5A;padding:8px 0">Sem reclamações no período.</div>'), unsafe_allow_html=True)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # BLOCO 3 — TEMAS x LOJAS e EVOLUCAO SEMANAL
+        with st.container(border=True):
+            st.markdown('<div class="section-title">Do que reclamam</div>', unsafe_allow_html=True)
+            ct1, ct2 = st.columns([1.15, 1])
+            with ct1:
+                st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin-bottom:4px;">Temas × lojas no período</div>', unsafe_allow_html=True)
+                hm = at_all.copy()
+                hm["loja"] = hm["unidade_curta"].map(_nm)
+                if len(hm):
+                    tab = pd.crosstab(hm["loja"], hm["tema"])
+                    ordem_l = [_nm(u) for u in _UN_ORD + [""] if _nm(u) in tab.index]
+                    tab = tab.loc[ordem_l, tab.sum().sort_values(ascending=False).index]
+                    fig_hm = go.Figure(go.Heatmap(z=tab.values, x=tab.columns.tolist(), y=tab.index.tolist(), text=tab.values, texttemplate="%{text}",
+                                                  colorscale=[[0, "#FBF7EF"], [0.35, "#E8C9A0"], [1, "#A8321E"]], showscale=False, xgap=3, ygap=3,
+                                                  hovertemplate="%{y} · %{x}: %{z}<extra></extra>"))
+                    fig_hm.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=6, b=6, l=6, r=6),
+                                         height=60 + 34 * len(tab.index), font=dict(family="Nunito", size=11, color=MARROM),
+                                         xaxis=dict(side="top"), yaxis=dict(autorange="reversed"))
+                    st.plotly_chart(fig_hm, use_container_width=True, key="fig_hm_recl")
+                else:
+                    st.caption("Sem reclamações no período.")
+            with ct2:
+                st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin-bottom:4px;">Dores mais citadas no período</div>', unsafe_allow_html=True)
+                sb = atual[atual["subtema"] != "—"]["subtema"].value_counts().head(8)
+                if len(sb):
+                    crit_set = set(atual[atual["critica"]]["subtema"])
+                    fig_sb = go.Figure(go.Bar(y=sb.index[::-1], x=sb.values[::-1], orientation="h", text=sb.values[::-1], textposition="outside",
+                                              marker_color=["#A8321E" if s in crit_set else "#B8923A" for s in sb.index[::-1]],
+                                              textfont=dict(family="Nunito", size=10, color=MARROM), cliponaxis=False))
+                    fig_sb.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=6, b=6, l=6, r=30),
+                                         xaxis=dict(showgrid=False, visible=False, range=[0, float(sb.max()) * 1.25]), yaxis=dict(tickfont=dict(family="Nunito", size=10, color=MARROM)),
+                                         height=60 + 30 * len(sb), font=dict(family="Nunito"))
+                    st.plotly_chart(fig_sb, use_container_width=True, key="fig_sb_recl")
+                    st.markdown('<div style="font-size:10px;color:#8B7A5A;">Vermelho = caso crítico.</div>', unsafe_allow_html=True)
+                else:
+                    st.caption("Sem subtemas no período.")
+            st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin:10px 0 4px 0;">Reclamações por semana · últimas 26 semanas (filtros aplicados)</div>', unsafe_allow_html=True)
+            ev = base[base["data"] > fim - pd.Timedelta(weeks=26)].copy()
+            if len(ev):
+                ev["semana"] = ev["data"].dt.to_period("W-SUN").dt.start_time
+                piv = pd.crosstab(ev["semana"], ev["tema"])
+                todas = pd.date_range(piv.index.min(), fim.to_period("W-SUN").start_time, freq="W-MON")
+                piv = piv.reindex(todas, fill_value=0)
+                cores_t = {"Atendimento": "#3D2B1F", "Produto": "#B8923A", "Delivery": "#4A90D9", "Ambiente": "#2e6b3e", "Preço": "#9B59B6", "Insatisfação Geral": "#8B7A5A"}
+                fig_ev = go.Figure()
+                for t in piv.sum().sort_values(ascending=False).index:
+                    fig_ev.add_trace(go.Bar(x=piv.index, y=piv[t], name=t, marker_color=cores_t.get(t, "#C9BFA8"),
+                                            hovertemplate="Semana de %{x|%d/%m}: %{y} · " + t + "<extra></extra>"))
+                fig_ev.update_layout(barmode="stack", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=10, b=10, l=10, r=10),
+                                     xaxis=dict(tickformat="%d/%m", tickfont=dict(family="Nunito", size=10, color=MARROM), showgrid=False),
+                                     yaxis=dict(showgrid=True, gridcolor="#E8DCC8", dtick=2, tickfont=dict(family="Nunito", size=10, color=MARROM)),
+                                     legend=dict(orientation="h", y=1.12, font=dict(family="Nunito", size=10, color=MARROM)), height=280, font=dict(family="Nunito"))
+                st.plotly_chart(fig_ev, use_container_width=True, key="fig_ev_recl")
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # BLOCO 4 — LISTA DE RECLAMACOES
+        with st.container(border=True):
+            st.markdown('<div class="section-title">Reclamações do período</div>', unsafe_allow_html=True)
+            so_crit = st.toggle("Só casos críticos e nota 1", value=False, key="recl_crit")
+            lst = atual.copy()
+            if so_crit:
+                lst = lst[lst["critica"] | (lst["avaliacao"] == 1)]
+            lst = lst.sort_values(["critica", "data"], ascending=[False, False])
+            st.markdown(f'<div style="font-size:11px;color:#8B7A5A;margin-bottom:6px;">{len(lst)} reclamações · casos críticos primeiro, depois as mais recentes.</div>', unsafe_allow_html=True)
+            html_l = ""
+            for _, r in lst.head(150).iterrows():
+                nv = r["avaliacao"]
+                estr = ("★" * int(nv) + "☆" * (5 - int(nv))) if pd.notna(nv) else ""
+                cor_n = "#2e6b3e" if pd.notna(nv) and nv >= 4 else "#B8923A" if pd.notna(nv) and nv >= 2 else VERMELHO
+                txt = str(r["comentario"]) if pd.notna(r["comentario"]) else ""
+                html_l += (f'<div style="padding:11px 0;border-bottom:1px solid #e8ddc8;">'
+                           f'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">'
+                           f'<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
+                           + (f'<span style="font-size:10px;font-weight:800;color:#fff;background:#A8321E;padding:2px 7px;border-radius:4px;">CRÍTICO</span>' if r["critica"] else "")
+                           + f'<span style="font-size:11px;font-weight:800;color:#fff;background:{"#3D2B1F" if r["unidade_curta"] else "#8B7A5A"};padding:2px 8px;border-radius:4px;">{_nm(r["unidade_curta"])}</span>'
+                           f'<span style="font-size:10px;background:#e8ddc8;color:#3D2B1F;padding:2px 6px;border-radius:4px;">{r["tema"]}</span>'
+                           + (f'<span style="font-size:10px;background:#f5e8e8;color:#8B2E2E;padding:2px 6px;border-radius:4px;">{r["subtema"]}</span>' if r["subtema"] != "—" else "")
+                           + f'</div><div style="font-size:11px;color:#8B7A5A;white-space:nowrap;"><span style="color:{cor_n};font-weight:700;">{estr}</span> {r["canal_n"]} · {dfmt(r["data"])}</div></div>'
+                           f'<div style="font-size:12.5px;color:#3D2B1F;line-height:1.5;">{txt[:700]}{"…" if len(txt) > 700 else ""}</div></div>')
+            if not html_l:
+                html_l = '<div style="font-size:12px;color:#8B7A5A">Nada no período com esses filtros.</div>'
+            st.markdown(f'<div style="max-height:520px;overflow-y:auto;padding-right:8px;">{html_l}</div>', unsafe_allow_html=True)
+
+            st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin:14px 0 4px 0;">Mensagem para o gerente</div>', unsafe_allow_html=True)
+            if un_sel in ("Todas", "Sem loja"):
+                st.caption("Escolha uma unidade no filtro acima para gerar a mensagem pronta para enviar à loja.")
+            else:
+                msg_l = atual.sort_values(["critica", "data"], ascending=[False, False])
+                linhas_m = [f"Reclamações públicas (Google/Instagram) · {_nm(un_sel)} · {dfmt(ini)} a {dfmt(fim)}",
+                            f"Total: {len(msg_l)} (período anterior: {len(ant)}) · casos críticos: {int(msg_l['critica'].sum())}", ""]
+                for _, r in msg_l.head(15).iterrows():
+                    nota_t = f" · nota {int(r['avaliacao'])}" if pd.notna(r["avaliacao"]) else ""
+                    c_t = str(r["comentario"]) if pd.notna(r["comentario"]) else ""
+                    linhas_m.append(f"{'[CRÍTICO] ' if r['critica'] else ''}{dfmt(r['data'])} · {r['canal_n']}{nota_t} · {r['tema']} / {r['subtema']}")
+                    linhas_m.append(f"  \"{c_t[:280]}{'…' if len(c_t) > 280 else ''}\"")
+                st.code("\n".join(linhas_m), language=None)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # BLOCO 5 — SAUDE DOS DADOS
+        sem_loja, sem_tema = int((df_recl["unidade_curta"] == "").sum()), int((df_recl["tema"] == "Sem tema").sum())
+        st.markdown(f'<div style="font-size:11px;color:#8B7A5A;padding:6px 2px;border-top:1px solid #e8ddc8;">Dados: {len(df_recl)} reclamações de {dfmt(df_recl["data"].min())} a {dfmt(fim)} · '
+                    f'{sem_loja} sem loja identificada · {sem_tema} sem tema · fonte: arquivos semanais do Buzzmonitor (data\\reclamacoes). '
+                    f'Se a última data estiver mais de 10 dias atrás, falta importar o arquivo da semana.</div>', unsafe_allow_html=True)
 
     st.markdown("<br>", unsafe_allow_html=True)
-
-    # BLOCO 1 — RADAR DA REDE
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Radar da Rede</div>', unsafe_allow_html=True)
-        total_recl = len(df_rf)
-        data_min = df_rf["data"].min()
-        data_max = df_rf["data"].max()
-        meses_periodo = max(1, ((data_max - data_min).days / 30)) if pd.notna(data_min) and pd.notna(data_max) else 1
-        recl_mes = total_recl / meses_periodo
-        nota_media = df_rf["avaliacao"].mean() if df_rf["avaliacao"].notna().any() else 0
-        pct_google = len(df_rf[df_rf["canal"]=="google_my_business"]) / total_recl * 100 if total_recl > 0 else 0
-        tema_top = df_rf["tema"].value_counts().index[0] if len(df_rf) > 0 and df_rf["tema"].notna().any() else "—"
-        col_r1, col_r2, col_r3, col_r4, col_r5 = st.columns(5)
-        with col_r1:
-            st.metric("Reclamacoes", total_recl)
-        with col_r2:
-            st.metric("Recl./Mes", f"{recl_mes:.1f}")
-        with col_r3:
-            cor_nota = "#2e6b3e" if nota_media >= 3 else "#B8923A" if nota_media >= 2 else VERMELHO
-            st.markdown(f'<div style="text-align:center;"><div style="font-size:12px;color:#8B7A5A;">Nota Media</div><div style="font-size:24px;font-weight:700;color:{cor_nota};">{nota_media:.2f}</div></div>', unsafe_allow_html=True)
-        with col_r4:
-            st.metric("Via Google", f"{pct_google:.0f}%")
-        with col_r5:
-            st.metric("Tema #1", tema_top)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # BLOCO 2 — COMPARATIVO POR UNIDADE
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Comparativo por Unidade</div>', unsafe_allow_html=True)
-        unidades_ord = ["Morumbi","Center Norte","Dom Pedro","Aricanduva","Guarulhos GRU3","Guarulhos GRU2","Tambore"]
-        rows_tab = []
-        for un in unidades_ord:
-            df_un = df_recl[df_recl["unidade_curta"]==un]
-            if len(df_un) == 0:
-                continue
-            n = len(df_un)
-            d_min = df_un["data"].min()
-            d_max = df_un["data"].max()
-            meses_un = max(1, (d_max - d_min).days / 30)
-            rpm = n / meses_un
-            nota_un = df_un["avaliacao"].mean() if df_un["avaliacao"].notna().any() else 0
-            tema_un = df_un["tema"].value_counts().index[0] if df_un["tema"].notna().any() else "—"
-            subtema_un = df_un["subtema"].value_counts().index[0] if df_un["subtema"].notna().any() else "—"
-            rows_tab.append({"Unidade": un, "Recl.": n, "Recl./Mes": f"{rpm:.1f}", "Nota": nota_un, "Tema #1": tema_un, "Dor Principal": subtema_un})
-        df_tab_un = pd.DataFrame(rows_tab)
-        for _, row in df_tab_un.iterrows():
-            nota_v = row["Nota"]
-            cor_n = "#2e6b3e" if nota_v >= 3 else "#B8923A" if nota_v >= 2 else VERMELHO
-            st.markdown(
-                f'<div style="display:flex;align-items:center;padding:10px 0;border-bottom:1px solid #e8ddc8;gap:12px;">' +
-                f'<div style="flex:2;font-size:12px;font-weight:700;color:#3D2B1F;">{row["Unidade"]}</div>' +
-                f'<div style="flex:1;text-align:center;"><div style="font-size:9px;color:#8B7A5A;">RECL.</div><div style="font-size:14px;font-weight:700;color:#3D2B1F;">{row["Recl."]}</div></div>' +
-                f'<div style="flex:1;text-align:center;"><div style="font-size:9px;color:#8B7A5A;">RECL./MES</div><div style="font-size:14px;font-weight:700;color:#3D2B1F;">{row["Recl./Mes"]}</div></div>' +
-                f'<div style="flex:1;text-align:center;"><div style="font-size:9px;color:#8B7A5A;">NOTA</div><div style="font-size:14px;font-weight:700;color:{cor_n};">{nota_v:.2f}</div></div>' +
-                f'<div style="flex:2;text-align:center;"><div style="font-size:9px;color:#8B7A5A;">TEMA #1</div><div style="font-size:11px;color:#3D2B1F;">{row["Tema #1"]}</div></div>' +
-                f'<div style="flex:3;"><div style="font-size:9px;color:#8B7A5A;">DOR PRINCIPAL</div><div style="font-size:11px;color:#3D2B1F;">{row["Dor Principal"]}</div></div></div>',
-                unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # BLOCO 3 — EVOLUCAO MENSAL
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Evolucao Mensal de Reclamacoes</div>', unsafe_allow_html=True)
-        df_evo_recl = df_rf.copy()
-        df_evo_recl["mes"] = df_evo_recl["data"].dt.to_period("M").astype(str)
-        cores_un = {"Morumbi":"#B8923A","Center Norte":"#4A90D9","Dom Pedro":"#2e6b3e","Aricanduva":"#c0392b","Guarulhos GRU3":"#8B7A5A","Guarulhos GRU2":"#9B59B6","Tambore":"#16A085"}
-        # Total por mes (para calcular %)
-        df_total_mes = df_evo_recl.groupby("mes").size().reset_index(name="total")
-        fig_evo_recl = go.Figure()
-        for un in unidades_ord:
-            df_un_evo = df_evo_recl[df_evo_recl["unidade_curta"]==un].groupby("mes").size().reset_index(name="n")
-            if len(df_un_evo) == 0:
-                continue
-            df_un_evo = df_un_evo.merge(df_total_mes, on="mes", how="left")
-            df_un_evo["pct"] = (df_un_evo["n"] / df_un_evo["total"] * 100).round(1)
-            cor = cores_un.get(un, MARROM)
-            fig_evo_recl.add_trace(go.Scatter(
-                x=df_un_evo["mes"], y=df_un_evo["n"],
-                mode="lines+markers", name=un,
-                line=dict(color=cor, width=2),
-                marker=dict(size=7, color=cor),
-                yaxis="y1", legendgroup=un, showlegend=True
-            ))
-            fig_evo_recl.add_trace(go.Scatter(
-                x=df_un_evo["mes"], y=df_un_evo["pct"],
-                mode="lines", name=f"{un} %",
-                line=dict(color=cor, width=1.5, dash="dot"),
-                yaxis="y2", legendgroup=un, showlegend=False,
-                hovertemplate="%{y:.1f}%<extra>" + un + " share</extra>"
-            ))
-        fig_evo_recl.update_layout(
-            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-            margin=dict(t=10,b=10,l=10,r=60),
-            xaxis=dict(tickfont=dict(family="Nunito", size=10, color=MARROM), showgrid=False),
-            yaxis=dict(title="Reclamacoes", showgrid=True, gridcolor="#E8DCC8",
-                       tickfont=dict(family="Nunito", size=10, color=MARROM)),
-            yaxis2=dict(title="Share %", overlaying="y", side="right", showgrid=False,
-                        tickfont=dict(family="Nunito", size=10, color=MARROM),
-                        ticksuffix="%", range=[0, 60]),
-            legend=dict(font=dict(family="Nunito", size=10, color=MARROM), orientation="h", yanchor="bottom", y=1.02),
-            font=dict(family="Nunito"), height=320
-        )
-        st.markdown('<div style="font-size:10px;color:#8B7A5A;margin-bottom:4px;">Linha solida = volume ? Linha tracejada = % do total da rede</div>', unsafe_allow_html=True)
-        st.plotly_chart(fig_evo_recl, use_container_width=True, key="fig_evo_recl")
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # BLOCO 4 — MIX DE TEMAS
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Mix de Temas</div>', unsafe_allow_html=True)
-        col_t1, col_t2 = st.columns(2)
-        with col_t1:
-            st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin-bottom:8px;">Rede Geral</div>', unsafe_allow_html=True)
-            temas_rede = df_rf["tema"].value_counts().reset_index()
-            temas_rede.columns = ["tema","n"]
-            fig_temas = go.Figure(go.Bar(
-                y=temas_rede["tema"], x=temas_rede["n"],
-                orientation="h",
-                marker_color=[VERDE if i==0 else "#B8923A" if i==1 else "#8B7A5A" for i in range(len(temas_rede))],
-                text=temas_rede["n"], textposition="outside",
-                textfont=dict(family="Nunito", size=10, color=MARROM)
-            ))
-            fig_temas.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                margin=dict(t=10,b=10,l=10,r=40),
-                xaxis=dict(showgrid=False),
-                yaxis=dict(tickfont=dict(family="Nunito", size=10, color=MARROM)),
-                font=dict(family="Nunito"), height=280)
-            st.plotly_chart(fig_temas, use_container_width=True, key="fig_temas_recl")
-        with col_t2:
-            st.markdown('<div style="font-size:11px;font-weight:700;color:#8B9A2E;margin-bottom:8px;">Subtemas — Top 10</div>', unsafe_allow_html=True)
-            subtemas_rede = df_rf["subtema"].dropna().value_counts().head(10).reset_index()
-            subtemas_rede.columns = ["subtema","n"]
-            fig_sub = go.Figure(go.Bar(
-                y=subtemas_rede["subtema"], x=subtemas_rede["n"],
-                orientation="h",
-                marker_color=VERMELHO,
-                text=subtemas_rede["n"], textposition="outside",
-                textfont=dict(family="Nunito", size=10, color=MARROM)
-            ))
-            fig_sub.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                margin=dict(t=10,b=10,l=10,r=40),
-                xaxis=dict(showgrid=False),
-                yaxis=dict(tickfont=dict(family="Nunito", size=10, color=MARROM)),
-                font=dict(family="Nunito"), height=280)
-            st.plotly_chart(fig_sub, use_container_width=True, key="fig_sub_recl")
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # BLOCO 5 — VOZ DO CLIENTE
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Voz do Cliente</div>', unsafe_allow_html=True)
-        st.markdown('<div style="font-size:12px;color:#8B7A5A;margin-bottom:12px;">Reclamacoes reais do Buzzmonitor (Google + Instagram) — filtradas por unidade, tema e canal acima.</div>', unsafe_allow_html=True)
-        df_voz = df_rf.sort_values("data", ascending=False).head(100)
-        html_voz = ""
-        for _, row in df_voz.iterrows():
-            nota_v = row["avaliacao"]
-            cor_nota_v = "#2e6b3e" if pd.notna(nota_v) and nota_v >= 3 else "#B8923A" if pd.notna(nota_v) and nota_v >= 2 else VERMELHO
-            estrelas = "★" * int(nota_v) if pd.notna(nota_v) else "—"
-            canal_icon = "ðŸ“± Instagram" if row["canal"] == "instagram" else "ðŸ” Google"
-            tema_badge = row["tema"] if pd.notna(row["tema"]) else ""
-            subtema_badge = row["subtema"] if pd.notna(row["subtema"]) else ""
-            html_voz += (
-                f'<div style="padding:12px 0;border-bottom:1px solid #e8ddc8;">' +
-                f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
-                f'<div style="display:flex;gap:8px;align-items:center;">' +
-                f'<span style="font-size:11px;font-weight:800;color:#fff;background:{"#3D2B1F" if row["unidade_curta"] else "#8B7A5A"};padding:2px 8px;border-radius:4px;letter-spacing:0.03em;">{row["unidade_curta"] if row["unidade_curta"] else "Não Identificada"}</span>' +
-                f'<span style="font-size:9px;background:#e8ddc8;color:#3D2B1F;padding:2px 6px;border-radius:4px;">{tema_badge}</span>' +
-                (f'<span style="font-size:9px;background:#f5e8e8;color:#8B2E2E;padding:2px 6px;border-radius:4px;">{subtema_badge}</span>' if subtema_badge else "") +
-                f'</div>' +
-                f'<div style="display:flex;gap:8px;align-items:center;">' +
-                f'<span style="font-size:11px;color:{cor_nota_v};font-weight:700;">{estrelas}</span>' +
-                f'<span style="font-size:10px;color:#8B7A5A;">{canal_icon} {str(row["data"])[:10]}</span>' +
-                f'</div></div>' +
-                f'<div style="font-size:12px;color:#3D2B1F;line-height:1.5;">{str(row["comentario"])[:600]}{"..." if len(str(row["comentario"])) > 600 else ""}</div></div>'
-            )
-        st.markdown(f'<div style="height:420px;overflow-y:auto;padding-right:8px;">{html_voz}</div>', unsafe_allow_html=True)
-
-    # BLOCO 6 — REPUTACAO DIGITAL
-    with st.container(border=True):
-        st.markdown('<div class="section-title">Reputacao Digital — iFood, Google e TripAdvisor</div>', unsafe_allow_html=True)
-        st.markdown('<div style="font-size:12px;color:#8B7A5A;margin-bottom:12px;">Reviews coletados das plataformas digitais — complemento às reclamacoes do Buzzmonitor.</div>', unsafe_allow_html=True)
-
+    with st.expander("Reviews das plataformas (iFood, Google Reviews e TripAdvisor) · coleta automática"):
+        st.markdown('<div style="font-size:11px;color:#8B7A5A;margin-bottom:8px;">Avaliações coletadas automaticamente. A coleta do Google depende da tarefa automática de atualização.</div>', unsafe_allow_html=True)
         df_rev = df.copy()
         df_rev = df_rev[df_rev["sentimento"].notna()]
 
