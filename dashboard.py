@@ -351,6 +351,7 @@ with st.sidebar:
 if aba_sel == "Reviews":
     import unicodedata as _ud
     st.markdown('<div style="font-weight:800; font-size:26px; color:#3D2B1F; letter-spacing:0.08em; text-transform:uppercase; margin-bottom:4px;">Reclamações · Google e Redes Sociais</div>', unsafe_allow_html=True)
+    st.markdown('<style id="recl-css">[data-testid="stWidgetLabel"] p,[data-testid="stWidgetLabel"] label{color:#3D2B1F !important;font-weight:700 !important;}[data-testid="stRadio"] label p,[data-testid="stRadio"] div[role=radiogroup] p{color:#3D2B1F !important;}[data-testid="stMetricLabel"] p,[data-testid="stMetricLabel"] div{color:#8B7A5A !important;}[data-testid="stMetricValue"],[data-testid="stMetricValue"] div{color:#3D2B1F !important;}[data-testid="stCheckbox"] p,[data-testid="stToggle"] p,label[data-baseweb=checkbox] p{color:#3D2B1F !important;}[data-testid="stExpander"] summary p,[data-testid="stExpander"] summary span{color:#3D2B1F !important;font-weight:700 !important;}</style>', unsafe_allow_html=True)
     st.markdown('<div style="font-size:12px;color:#8B7A5A;margin-bottom:14px;">Controle das reclamações públicas captadas pelo Buzzmonitor (Google e Instagram). Volume baixo: cada caso grave aparece individualmente; comparações entre lojas usam janelas de semanas e são proporcionais ao movimento (por 10 mil clientes).</div>', unsafe_allow_html=True)
 
     def _sem_acento(s):
